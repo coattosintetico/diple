@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# diple: two-way sync of a KOReader library (books + .sdr sidecars) between
+# this laptop and a Kindle, over SSH. Pull, then push; per file, newer wins.
+#
+# The Kindle has no rsync, so its library is mounted locally with sshfs (SFTP)
+# and the laptop's rsync does all the work.
+#
+# Deletions are NOT propagated (no --delete): delete books on both sides by hand.
+#
+# Config: ~/.config/diple/config (bash syntax) overrides the defaults below.
+
+set -euo pipefail
+
+# --- defaults ---------------------------------------------------------------
+DIPLE_HOST="kindle"                       # alias from ~/.ssh/config
+KINDLE_LIB="/mnt/us/documents"            # library on the Kindle
+LOCAL_LIB="$HOME/Documents/epubs"         # library on the laptop
+MAX_SKEW=60                               # seconds of clock skew tolerated
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/diple/config"
+# shellcheck source=/dev/null
+[[ -f "$CONFIG" ]] && source "$CONFIG"
+
+usage() {
+    cat <<EOF
+Usage: diple [-n|--dry-run] [-h|--help]
+
+Syncs $DIPLE_HOST:$KINDLE_LIB/ <-> $LOCAL_LIB/
+  -n, --dry-run   show what would change in both directions, change nothing
+Config: $CONFIG
+EOF
+}
+
+DRY_RUN=()
+case "${1:-}" in
+    -n|--dry-run) DRY_RUN=(--dry-run) ;;
+    -h|--help)    usage; exit 0 ;;
+    "")           ;;
+    *)            usage >&2; exit 2 ;;
+esac
+
+die() { echo "diple: $*" >&2; exit 1; }
+
+# --- preflight --------------------------------------------------------------
+command -v sshfs >/dev/null || die "sshfs is not installed (sudo apt install sshfs)"
+[[ -d "$LOCAL_LIB" ]] || die "local library not found: $LOCAL_LIB"
+
+if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "$DIPLE_HOST" true 2>/dev/null; then
+    die "cannot reach '$DIPLE_HOST'. Is the Kindle's Wi-Fi on and the SSH server started in KOReader (cog menu > Network > SSH server)? Has its IP changed? Check with: ssh -v $DIPLE_HOST"
+fi
+
+# --update compares mtimes, so both clocks must agree.
+remote_now=$(ssh "$DIPLE_HOST" 'date +%s')
+skew=$(( $(date +%s) - remote_now ))
+if (( ${skew#-} > MAX_SKEW )); then
+    echo "diple: WARNING: Kindle clock is off by ${skew}s; 'newer wins' may pick the wrong file." >&2
+fi
+
+# --- mount ------------------------------------------------------------------
+MNT=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/diple.XXXXXX")
+cleanup() {
+    fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true
+    rmdir "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+sshfs "$DIPLE_HOST:$KINDLE_LIB" "$MNT" -o ServerAliveInterval=15 \
+    || die "could not mount $DIPLE_HOST:$KINDLE_LIB with sshfs"
+
+# --- sync -------------------------------------------------------------------
+# -rt instead of -a: the Kindle's storage has no real owners/permissions.
+# --modify-window=1: FAT-like storage keeps mtimes with 2-second resolution.
+# -m: skip empty dirs (the Kindle's native reader leaves empty .sdr folders).
+# *.old: KOReader's own sidecar backups (metadata.*.lua.old), local to each device.
+# *.sdr/*.mbp* etc.: the Kindle's native reader also keeps its files in .sdr folders.
+# dictionaries, *.kual, *.run_hotfix: Kindle/jailbreak files, not books.
+RSYNC_OPTS=(
+    -rt --update --modify-window=1 -m
+    --itemize-changes
+    --exclude='*.old' --exclude='*.tmp' --exclude='.DS_Store'
+    --exclude='*.sdr/*.mbp*' --exclude='*.sdr/*.mbs' --exclude='*.sdr/*.azw3[fr]'
+    --exclude='*.sdr/*.pd[st]' --exclude='*.sdr/*.yjr' --exclude='*.sdr/*.yjf'
+    --exclude='/dictionaries/' --exclude='/*.kual' --exclude='/*.run_hotfix'
+    "${DRY_RUN[@]}"
+)
+
+# Runs rsync, echoes its itemized output, sets COUNT to the number of files transferred.
+run() {
+    local label=$1; shift
+    local out
+    echo "== $label"
+    out=$(rsync "${RSYNC_OPTS[@]}" "$@")
+    [[ -n "$out" ]] && echo "$out"
+    COUNT=$(grep -c '^>f' <<<"$out" || true)
+}
+
+run "pull: Kindle -> laptop" "$MNT/" "$LOCAL_LIB/"
+pulled=$COUNT
+run "push: laptop -> Kindle" "$LOCAL_LIB/" "$MNT/"
+pushed=$COUNT
+
+echo
+echo "${DRY_RUN:+[dry run] }pulled $pulled file(s), pushed $pushed file(s)."
