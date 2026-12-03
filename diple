@@ -83,20 +83,68 @@ RSYNC_OPTS=(
     "${DRY_RUN[@]}"
 )
 
-# Runs rsync, echoes its itemized output, sets COUNT to the number of files transferred.
-run() {
-    local label=$1; shift
-    local out
-    echo "== $label"
-    out=$(rsync "${RSYNC_OPTS[@]}" "$@")
-    [[ -n "$out" ]] && echo "$out"
-    COUNT=$(grep -c '^>f' <<<"$out" || true)
+# Turns one rsync --itemize-changes line ("YXcstpoguax path") into a readable
+# line. Folder-only lines (just a folder's timestamp) are dropped as noise.
+# Sets SEEN_DATE_ONLY=1 if it printed a "date only" line.
+describe() {
+    local code=${1:0:11} path=${1:12}
+    local change what name
+
+    [[ ${code:1:1} == f ]] || return 0          # skip folders
+
+    if [[ ${code:2} == +++++++++ ]]; then
+        change="new"
+    elif [[ ${code:3:1} == s ]]; then
+        change="changed"
+    elif [[ ${code:4:1} == t ]]; then
+        change="date only"; SEEN_DATE_ONLY=1
+    else
+        change="other ($code)"
+    fi
+
+    case "$path" in
+        *.sdr/metadata.*.lua) what="reading progress"; name=${path%.sdr/*} ;;
+        *.sdr/*)              what="KOReader data";    name=$path ;;
+        *.epub|*.pdf|*.mobi|*.azw|*.azw3|*.fb2|*.cbz|*.djvu|*.txt)
+                              what="book";             name=$path ;;
+        *)                    what="file";             name=$path ;;
+    esac
+
+    printf '  %-10s %-17s %s\n' "$change" "$what" "$name"
 }
 
-run "pull: Kindle -> laptop" "$MNT/" "$LOCAL_LIB/"
+# Runs rsync and prints what it copies in plain language.
+# Sets COUNT to the number of files copied.
+run() {
+    local label=$1; shift
+    local out line
+    echo "== $label"
+    out=$(rsync "${RSYNC_OPTS[@]}" "$@")
+    COUNT=$(grep -c '^>f' <<<"$out" || true)
+    if (( COUNT == 0 )); then
+        echo "  nothing to copy"
+        return
+    fi
+    while IFS= read -r line; do
+        describe "$line"
+    done <<<"$out"
+}
+
+SEEN_DATE_ONLY=0
+run "Kindle -> laptop" "$MNT/" "$LOCAL_LIB/"
 pulled=$COUNT
-run "push: laptop -> Kindle" "$LOCAL_LIB/" "$MNT/"
+run "laptop -> Kindle" "$LOCAL_LIB/" "$MNT/"
 pushed=$COUNT
 
 echo
-echo "${DRY_RUN:+[dry run] }pulled $pulled file(s), pushed $pushed file(s)."
+if (( SEEN_DATE_ONLY )); then
+    echo "\"date only\": same size, only the timestamp differs. The contents are almost"
+    echo "certainly identical, so copying just brings the dates in line."
+    echo
+fi
+if [[ -n "${DRY_RUN[*]}" ]]; then
+    echo "Dry run, nothing was changed. A real run would copy $pulled file(s) from the"
+    echo "Kindle and $pushed file(s) to it."
+else
+    echo "Done: copied $pulled file(s) from the Kindle and $pushed file(s) to it."
+fi

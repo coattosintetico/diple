@@ -68,12 +68,21 @@ Nothing outside the two library folders is touched (KOReader settings, history, 
 
 ### Reading the output
 
-Each line is rsync's `--itemize-changes` code, e.g. `>f.st...... book.epub`:
-- 1st char: `>` file copied, `c` created (folder), `.` nothing copied, only attributes updated.
-- 2nd char: `f` file, `d` folder.
-- Rest: `+++++++++` brand-new item; otherwise `s` size differed, `t` mtime differed.
+```
+== Kindle -> laptop
+  date only  book              barry-schwartz_por-que-mas-es-menos.epub
+  changed    reading progress  epicteto_enquiridion
+== laptop -> Kindle
+  nothing to copy
+```
 
-Lines are listed under `== pull: Kindle -> laptop` or `== push: laptop -> Kindle`.
+Each line is one file that is (or, with `-n`, would be) copied in that direction:
+- **new**: doesn't exist on the other side yet.
+- **changed**: size differs; the contents really changed.
+- **date only**: same size, newer timestamp. Almost certainly identical (e.g. the copy tool didn't keep the date); copying just aligns the dates.
+- **reading progress**: KOReader's sidecar (`<book>.sdr/metadata.*.lua`: position, highlights, notes) for that book.
+
+Folders whose only difference is their timestamp aren't shown.
 
 ---
 
